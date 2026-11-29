@@ -13,6 +13,18 @@ use shvrpc::rpc::ShvRI;
 use url::Url;
 
 pub type SharedBrokerConfig = Arc<BrokerConfig>;
+
+/// How `access` and `policies` from the config file are applied to the access database on broker start.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum AccessDbInit {
+    /// Config file is upserted into the database on every start, config file wins.
+    #[default]
+    Merge,
+    /// Config file only initializes an empty database, after that the database is the source of truth.
+    /// Config can still be applied later by `.broker:applyAccessConfigToDatabase`.
+    Seed,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct BrokerConfig {
     #[serde(default)]
@@ -20,10 +32,9 @@ pub struct BrokerConfig {
     pub listen: Vec<Listen>,
     #[serde(default)]
     pub use_access_db: bool,
-    /// Do not apply `access` and `policies` from the config file to the access database on broker start,
-    /// the database content is used as is. Config can still be applied later by `.broker:applyAccessConfigToDatabase`.
+    /// How `access` and `policies` from the config file are applied to the access database on broker start.
     #[serde(default)]
-    pub skip_db_config_merge: bool,
+    pub access_db_init: AccessDbInit,
     #[serde(default)]
     pub shv2_compatibility: bool,
     #[serde(default)]
@@ -647,7 +658,7 @@ impl Default for BrokerConfig {
             name: Some("foo".into()),
             listen: vec![Listen { url: Url::parse("tcp://localhost:3755").expect("TCP default URL should be valid") }],
             use_access_db: false,
-            skip_db_config_merge: false,
+            access_db_init: AccessDbInit::default(),
             shv2_compatibility: false,
             time_broadcast: false,
             data_directory: None,
