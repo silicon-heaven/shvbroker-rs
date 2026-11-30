@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use crate::brokerimpl::{BrokerImpl, LastLogin, Policies, Policy};
+use crate::brokerimpl::{BrokerImpl, LastLogin, Peer, Policies, Policy, Subscription};
 use crate::sql;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -667,5 +667,68 @@ smol_macros::test! {
         assert!(peer_reader.try_recv().is_err());
 
         broker_task.cancel().await;
+    }
+}
+
+smol_macros::test! {
+    async fn test_signal_emission_requires_mount_point_and_prefixes_mounted_paths() {
+        let unmounted_peer_id: PeerId = 1;
+        let mounted_peer_id: PeerId = 2;
+        let subscriber_peer_id: PeerId = 3;
+        let subscription = Subscription::new(&SubscriptionParam {
+            ri: "**:*".parse().unwrap(),
+            ttl: None,
+        }).unwrap();
+        let (subscriber_sender, mut subscriber_reader) = unbounded();
+        let peers = smol::lock::RwLock::new(std::collections::BTreeMap::from([
+            (unmounted_peer_id, Peer {
+                id: unmounted_peer_id,
+                kind: PeerKind::Client {
+                    user: "test".to_string(),
+                },
+                sender: unbounded().0,
+                mount_point: None,
+                subscribe_api: None,
+                subscriptions: vec![],
+                forwarded_subscriptions: vec![],
+            }),
+            (mounted_peer_id, Peer {
+                id: mounted_peer_id,
+                kind: PeerKind::Device {
+                    user: "test".to_string(),
+                    device_id: None,
+                    mount_point: Some("test/device".to_string()),
+                },
+                sender: unbounded().0,
+                mount_point: Some("test/device".to_string()),
+                subscribe_api: None,
+                subscriptions: vec![],
+                forwarded_subscriptions: vec![],
+            }),
+            (subscriber_peer_id, Peer {
+                id: subscriber_peer_id,
+                kind: PeerKind::Client {
+                    user: "test".to_string(),
+                },
+                sender: subscriber_sender,
+                mount_point: None,
+                subscribe_api: None,
+                subscriptions: vec![subscription],
+                forwarded_subscriptions: vec![],
+            }),
+        ]));
+        let signal_frame = RpcMessage::new_signal("shv/dev/test", "changed").to_frame().unwrap();
+
+        assert!(BrokerImpl::emit_rpc_signal_frame(&peers, unmounted_peer_id, &signal_frame).await.is_err());
+        assert!(subscriber_reader.try_recv().is_err());
+        BrokerImpl::emit_rpc_signal_frame(&peers, mounted_peer_id, &signal_frame).await.unwrap();
+        match subscriber_reader.try_recv().unwrap() {
+            BrokerToPeerMessage::SendFrame(frame) => {
+                assert_eq!(frame.shv_path(), Some("test/device/shv/dev/test"));
+            }
+            message => {
+                panic!("unexpected message: {message:?}");
+            }
+        }
     }
 }

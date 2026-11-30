@@ -1267,8 +1267,11 @@ impl BrokerImpl {
                         shv_path = new_path;
                     }
                 }
+
                 if let Some(mount_point) = &peer.mount_point {
                     shv_path = join_path(mount_point, &shv_path);
+                } else {
+                    return Err("Ignoring a signal from a non-mounted peer".into());
                 }
             }
             let ri = ShvRI::from_path_method_signal(
