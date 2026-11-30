@@ -4,7 +4,7 @@ use log::info;
 use async_sqlite::{ClientBuilder, Client};
 use shvproto::RpcValue;
 
-use crate::{brokerimpl::LastLogin, config::{AccessConfig, Policies, UpdateSqlOperation, upsert_config}};
+use crate::{brokerimpl::LastLogin, config::{AccessConfig, AccessDbInit, Policies, UpdateSqlOperation, upsert_config}};
 
 pub const TBL_MOUNTS: &str = "mounts";
 pub const TBL_USERS: &str = "users";
@@ -12,16 +12,7 @@ pub const TBL_ROLES: &str = "roles";
 pub const TBL_POLICIES: &str = "policies";
 pub const TBL_LAST_LOGIN: &str = "last_login";
 
-/// What to do with access and policies from the config file when the access database is opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigMerge {
-    /// Upsert config file access and policies into the database, config file wins.
-    Apply,
-    /// Use the database content as is.
-    Skip,
-}
-
-pub async fn migrate_sqlite_connection(sql_config_file: &PathBuf, access: &AccessConfig, policies: &Policies, config_merge: ConfigMerge) -> shvrpc::Result<(Client, AccessConfig, Policies, LastLogin)> {
+pub async fn migrate_sqlite_connection(sql_config_file: &PathBuf, access: &AccessConfig, policies: &Policies, access_db_init: AccessDbInit) -> shvrpc::Result<(Client, AccessConfig, Policies, LastLogin)> {
     info!("Opening SQLite access db file: {}", sql_config_file.to_str().expect("Valid path"));
     let sql_connection = if sql_config_file == ":memory:" {
         // In memoty database is the default.
@@ -49,7 +40,7 @@ pub async fn migrate_sqlite_connection(sql_config_file: &PathBuf, access: &Acces
 
         sql_connection
     };
-    let (access_config, policies, last_login) = load_access_sqlite(&sql_connection, access, policies, config_merge).await?;
+    let (access_config, policies, last_login) = load_access_sqlite(&sql_connection, access, policies, access_db_init).await?;
 
     Ok((sql_connection, access_config, policies, last_login))
 }
@@ -107,7 +98,7 @@ pub(crate) async fn update_sql(oper: Vec<UpdateSqlOperation<'_>>, sql_connection
         .map_err(|err| shvrpc::rpcmessage::RpcError::new(shvrpc::rpcmessage::RpcErrorCode::MethodCallException, err.to_string()).into())
 }
 
-async fn load_access_sqlite(sql_conn: &Client, default_access: &AccessConfig, default_policies: &Policies, config_merge: ConfigMerge) -> shvrpc::Result<(AccessConfig, Policies, LastLogin)> {
+async fn load_access_sqlite(sql_conn: &Client, default_access: &AccessConfig, default_policies: &Policies, access_db_init: AccessDbInit) -> shvrpc::Result<(AccessConfig, Policies, LastLogin)> {
     async fn load_table<TableElementType: serde::Serialize + for <'a> serde::Deserialize<'a> + 'static + Send>(sql_conn: &Client, table_name: &'static str) -> shvrpc::Result<BTreeMap<String, TableElementType>> {
         ensure_table_exists(sql_conn, table_name)
             .await
@@ -131,19 +122,24 @@ async fn load_access_sqlite(sql_conn: &Client, default_access: &AccessConfig, de
         }).await
     }
 
-    let mut access = AccessConfig::new(
-        load_table(sql_conn, TBL_USERS).await?,
-        load_table(sql_conn, TBL_ROLES).await?,
-        load_table(sql_conn, TBL_MOUNTS).await?,
-    )?;
+    let users = load_table(sql_conn, TBL_USERS).await?;
+    let roles = load_table(sql_conn, TBL_ROLES).await?;
+    let mounts = load_table(sql_conn, TBL_MOUNTS).await?;
+    let policies = load_table(sql_conn, TBL_POLICIES).await?;
+    let db_is_empty = users.is_empty() && roles.is_empty() && mounts.is_empty() && policies.is_empty();
 
-    let mut policies = Policies::new(load_table(sql_conn, TBL_POLICIES).await?);
-    match config_merge {
-        ConfigMerge::Apply => {
-            info!("Applying access config to the access database");
+    let mut access = AccessConfig::new(users, roles, mounts)?;
+    let mut policies = Policies::new(policies);
+    match access_db_init {
+        AccessDbInit::Merge => {
+            info!("Merging access config into the access database");
             upsert_config(&mut access, default_access, &mut policies, default_policies, sql_conn).await?;
         }
-        ConfigMerge::Skip => info!("Skipping merge of access config to the access database"),
+        AccessDbInit::Seed if db_is_empty => {
+            info!("Access database is empty, seeding it from the access config");
+            upsert_config(&mut access, default_access, &mut policies, default_policies, sql_conn).await?;
+        }
+        AccessDbInit::Seed => info!("Access database is not empty, using it as is"),
     }
 
     let last_login = load_table(sql_conn, TBL_LAST_LOGIN).await?
