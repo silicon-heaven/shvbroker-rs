@@ -207,12 +207,15 @@ smol_macros::test! {
         */
         let resp = call(".broker", "ls", Some("access".into()), &mut call_ctx).await.unwrap();
         assert_eq!(resp, RpcValue::from(true));
-        let resp = call(".broker", METH_SET_VERBOSITY, Some(".=E,shvbroker::peer=D".into()), &mut call_ctx).await.unwrap();
+        let resp = call(".broker", METH_SET_VERBOSITY, Some(".=E,shvbroker::peer=D,*=I,Access=O,=W".into()), &mut call_ctx).await.unwrap();
         assert_eq!(resp, RpcValue::null());
         {
             let log_specification = log_specification.read().unwrap();
             assert!(log_specification.enabled(log::Level::Debug, "shvbroker::peer"));
             assert!(!log_specification.enabled(log::Level::Debug, "shvbroker::brokerimpl"));
+            assert_eq!(log_specification.level_for_module(None), Some(log::LevelFilter::Warn));
+            assert_eq!(log_specification.level_for_module(Some("*")), Some(log::LevelFilter::Info));
+            assert_eq!(log_specification.level_for_module(Some("Access")), Some(log::LevelFilter::Off));
         }
         let resp = call(".broker/access", "ls", None, &mut call_ctx).await.unwrap();
         assert!(resp.is_list());

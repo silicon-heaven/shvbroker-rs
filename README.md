@@ -25,6 +25,20 @@ Edit config, save config, run broker
 ./shvbroker --config myconfig.yaml
 ```
 
+### Log verbosity
+
+Use the same comma-separated specification with `--verbose` at startup or `.broker:setVerbosity` at runtime:
+
+```bash
+./shvbroker --config myconfig.yaml --verbose '=E,*=I,Access=D'
+```
+
+- `=E` sets the default for non-topic logs to Error.
+- `*=I` sets the default for all topics to Info.
+- `Access=D` sets only the `Access` topic to Debug, overriding the topic default.
+
+Without overrides, non-topic logs default to Info and topics to Warn. Module filters such as `shvbroker::peer=D` override the non-topic default, and `.=` is shorthand for `shvbroker=`.
+
 ## Migrating Legacy SHVBroker Configuration
 
 ### Overview
