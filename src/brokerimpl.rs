@@ -1,7 +1,7 @@
 use crate::config::{AccessConfig, ConnectionMountSettings, Listen, Password, SharedBrokerConfig, UpdateSqlOperation};
 pub use crate::config::{Policy, Policies};
 use crate::shvnode::{
-    AppNode, BrokerAccessLastLoginNode, BrokerAccessMountsNode, BrokerAccessPoliciesNode, BrokerAccessRolesNode, BrokerAccessUsersNode, BrokerCurrentClientNode, BrokerNode, DIR_APP, DIR_BROKER, DIR_BROKER_ACCESS_LAST_LOGIN, DIR_BROKER_ACCESS_MOUNTS, DIR_BROKER_ACCESS_POLICIES, DIR_BROKER_ACCESS_ROLES, DIR_BROKER_ACCESS_USERS, DIR_BROKER_CURRENT_CLIENT, DIR_SHV2_BROKER_APP, DIR_SHV2_BROKER_ETC_ACL_MOUNTS, DIR_SHV2_BROKER_ETC_ACL_ROLES, DIR_SHV2_BROKER_ETC_ACL_USERS, METH_LS, METH_SUBSCRIBE, METH_UNSUBSCRIBE, ProcessRequestRetval, RequestedGranted, SIG_LSMOD, SIG_MNTMOD, Shv2BrokerAppNode, ShvNode, process_local_dir_ls
+    AppNode, BROKER_CLIENT_ACCESS_LEVEL, BrokerAccessLastLoginNode, BrokerAccessMountsNode, BrokerAccessPoliciesNode, BrokerAccessRolesNode, BrokerAccessUsersNode, BrokerCurrentClientNode, BrokerNode, DIR_APP, DIR_BROKER, DIR_BROKER_ACCESS_LAST_LOGIN, DIR_BROKER_ACCESS_MOUNTS, DIR_BROKER_ACCESS_POLICIES, DIR_BROKER_ACCESS_ROLES, DIR_BROKER_ACCESS_USERS, DIR_BROKER_CLIENT, DIR_BROKER_CURRENT_CLIENT, DIR_SHV2_BROKER_APP, DIR_SHV2_BROKER_ETC_ACL_MOUNTS, DIR_SHV2_BROKER_ETC_ACL_ROLES, DIR_SHV2_BROKER_ETC_ACL_USERS, METH_LS, METH_SUBSCRIBE, METH_UNSUBSCRIBE, ProcessRequestRetval, RequestedGranted, SIG_LSMOD, SIG_MNTMOD, Shv2BrokerAppNode, ShvNode, process_local_dir_ls
 };
 use crate::spawn::spawn_and_log_error;
 use crate::sql::{TBL_LAST_LOGIN, update_sql};
@@ -97,7 +97,7 @@ pub enum BrokerCommand {
         result_sender: Option<oneshot::Sender<Result<(), String>>>,
     },
     FrameReceived {
-        peer_id: PeerId,
+        originating_peer_id: PeerId,
         frame: RpcFrame,
     },
     PeerGone {
@@ -1114,6 +1114,17 @@ impl BrokerImpl {
                     return Ok(());
                 }
             };
+            let required = BROKER_CLIENT_ACCESS_LEVEL;
+            if starts_with_path(&shv_path, DIR_BROKER_CLIENT)
+                && grant_access_level.is_none_or(|granted| granted < required as i32)
+            {
+                let err = RpcError::new(
+                    RpcErrorCode::PermissionDenied,
+                    format!("Insufficient permissions. Method '{shv_path}:{method}()' requires {required:?}"),
+                );
+                Self::send_response(&self.peers, peer_id, response_meta, Err(err)).await?;
+                return Ok(());
+            }
             let local_result = process_local_dir_ls(&self.mounts, &frame);
             if let Some(result) = local_result {
                 Self::send_response(&self.peers, peer_id, response_meta, result).await?;
@@ -1228,6 +1239,9 @@ impl BrokerImpl {
             }
             return Ok(());
         } else if frame.is_response() {
+            if self.peers.read().await.get(&peer_id).is_some_and(|peer| peer.mount_point.is_none()) {
+                return Err("Ignoring a response from a non-mounted peer".into());
+            }
             let mut frame = frame;
             if let Some(fwd_peer_id) = frame.pop_caller_id() {
                 if frame.tag(RevCallerIds as i32).is_some() {
@@ -1267,8 +1281,11 @@ impl BrokerImpl {
                         shv_path = new_path;
                     }
                 }
+
                 if let Some(mount_point) = &peer.mount_point {
                     shv_path = join_path(mount_point, &shv_path);
+                } else {
+                    return Err("Ignoring a signal from a non-mounted peer".into());
                 }
             }
             let ri = ShvRI::from_path_method_signal(
@@ -1390,7 +1407,7 @@ impl BrokerImpl {
     async fn process_broker_command(&mut self, broker_command: BrokerCommand, ex: &smol::Executor<'static>) -> shvrpc::Result<()> {
         match broker_command {
             BrokerCommand::FrameReceived {
-                peer_id,
+                originating_peer_id: peer_id,
                 frame,
             } => {
                 if let Err(err) = self.process_rpc_frame(peer_id, frame).await {
@@ -1714,7 +1731,7 @@ impl BrokerImpl {
         // this might happen when connection to parent broker is restored
         // after parent broker reset
         assert!(!self.peers.read().await.contains_key(&peer_id), "Peer ID: {peer_id} exists already!");
-        let client_path = join_path(DIR_BROKER, format!("client/{peer_id}"));
+        let client_path = join_path(DIR_BROKER_CLIENT, peer_id.to_string());
         let (effective_mount_point, via_device_id, is_broker_as_client_mount) = match &peer_kind {
             PeerKind::Client { .. } => (None, false, false),
             PeerKind::Broker(connection_settings) => {
@@ -1881,6 +1898,7 @@ mod test {
     use std::collections::BTreeMap;
 
     use crate::brokerimpl::BrokerCommand;
+    use crate::brokerimpl::BrokerToPeerMessage;
     use crate::brokerimpl::LastLogin;
     use crate::brokerimpl::Peer;
     use crate::brokerimpl::PeerKind;
@@ -1891,6 +1909,8 @@ mod test {
     use crate::config::AccessConfig;
     use crate::config::Password;
     use crate::config::{BrokerConfig, SharedBrokerConfig};
+    use shvrpc::rpcmessage::PeerId;
+    use shvrpc::{RpcMessage, RpcMessageMetaTags};
 
     smol_macros::test! {
         async fn test_broker() {
@@ -1982,6 +2002,86 @@ mod test {
                 let resp = reader.try_recv().expect("Receiving responses must work").expect("We need to have a value");
                 assert_eq!(resp.is_some(), expected_result);
             }
+        }
+    }
+
+    smol_macros::test! {
+        async fn test_unmounted_peer_responses_are_ignored(ex: std::sync::Arc<smol::Executor<'static>>) {
+            let config = BrokerConfig::default();
+            let access = config.access.clone();
+            let (command_sender, _) = unbounded();
+            let mut broker = BrokerImpl::new(
+                SharedBrokerConfig::new(config),
+                access,
+                LastLogin::default(),
+                Policies::default(),
+                command_sender,
+                None,
+                std::sync::Arc::new(std::sync::RwLock::new(flexi_logger::LogSpecification::info())),
+                ex.clone(),
+            );
+
+            let unmounted_peer_id: PeerId = 1;
+            let mounted_peer_id: PeerId = 2;
+            let caller_peer_id: PeerId = 3;
+            let (unmounted_sender, mut unmounted_receiver) = unbounded::<BrokerToPeerMessage>();
+            let (caller_sender, mut caller_receiver) = unbounded();
+            broker.peers.write().await.extend([
+                (unmounted_peer_id, Peer {
+                    id: unmounted_peer_id,
+                    kind: PeerKind::Client {
+                        user: "test".to_string(),
+                    },
+                    sender: unmounted_sender,
+                    mount_point: None,
+                    subscribe_api: None,
+                    subscriptions: vec![],
+                    forwarded_subscriptions: vec![],
+                }),
+                (mounted_peer_id, Peer {
+                    id: mounted_peer_id,
+                    kind: PeerKind::Device {
+                        user: "test".to_string(),
+                        device_id: None,
+                        mount_point: Some("test/device".to_string()),
+                    },
+                    sender: unbounded().0,
+                    mount_point: Some("test/device".to_string()),
+                    subscribe_api: None,
+                    subscriptions: vec![],
+                    forwarded_subscriptions: vec![],
+                }),
+                (caller_peer_id, Peer {
+                    id: caller_peer_id,
+                    kind: PeerKind::Client {
+                        user: "test".to_string(),
+                    },
+                    sender: caller_sender,
+                    mount_point: None,
+                    subscribe_api: None,
+                    subscriptions: vec![],
+                    forwarded_subscriptions: vec![],
+                }),
+            ]);
+
+            let mut forwarded_request = RpcMessage::new_request("test/device", "method");
+            forwarded_request.push_caller_id(caller_peer_id);
+            let forwarded_response = forwarded_request.prepare_response().unwrap().to_frame().unwrap();
+            // Caller-ID responses from unmounted peers are ignored without disconnecting them.
+            broker.process_broker_command(BrokerCommand::FrameReceived {
+                originating_peer_id: unmounted_peer_id,
+                frame: forwarded_response.clone(),
+            }, &ex).await.unwrap();
+            assert!(caller_receiver.try_recv().is_err());
+            assert!(unmounted_receiver.try_recv().is_err());
+            assert!(broker.peers.read().await.contains_key(&unmounted_peer_id));
+
+            // Caller-ID responses from mounted peers are still forwarded.
+            broker.process_broker_command(BrokerCommand::FrameReceived {
+                originating_peer_id: mounted_peer_id,
+                frame: forwarded_response,
+            }, &ex).await.unwrap();
+            assert!(matches!(caller_receiver.try_recv().unwrap(), BrokerToPeerMessage::SendFrame(_)));
         }
     }
 

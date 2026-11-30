@@ -1,13 +1,14 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use crate::brokerimpl::{BrokerImpl, LastLogin, Policies, Policy};
+use crate::brokerimpl::{BrokerImpl, LastLogin, Peer, Policies, Policy, Subscription};
 use crate::sql;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
 use flexi_logger::LogSpecification;
 use shvproto::{Map, RpcValue};
+use shvrpc::metamethod::AccessLevel;
 use shvrpc::rpcframe::RpcFrame;
 use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use shvrpc::rpc::SubscriptionParam;
@@ -16,7 +17,7 @@ use shvrpc::util::join_path;
 use smol::Executor;
 use crate::brokerimpl::{BrokerToPeerMessage, PeerKind, BrokerCommand};
 use crate::config::{AccessRule, BrokerConfig, Mount, Password, Role, SharedBrokerConfig, User};
-use crate::shvnode::{METH_APPLY_ACCESS_CONFIG_TO_DATABASE, METH_CHANGE_PASSWORD, METH_LS, METH_SET_VALUE, METH_SET_VERBOSITY, METH_SUBSCRIBE, METH_UNSUBSCRIBE, METH_VALUE};
+use crate::shvnode::{METH_APPLY_ACCESS_CONFIG_TO_DATABASE, METH_CHANGE_PASSWORD, METH_DIR, METH_LS, METH_PING, METH_SET_VALUE, METH_SET_VERBOSITY, METH_SUBSCRIBE, METH_UNSUBSCRIBE, METH_VALUE};
 
 struct CallCtx {
     writer: UnboundedSender<BrokerCommand>,
@@ -28,7 +29,7 @@ async fn call2(shv_path: &str, method: &str, param: Option<RpcValue>, ctx: &mut 
     let rqid = resp_rq_id.map_or_else(|| rq.request_id(), Some);
     let frame = RpcFrame::from_rpcmessage(&rq).expect("valid message");
     println!("request: {}", frame.to_rpcmesage().unwrap());
-    ctx.writer.unbounded_send(BrokerCommand::FrameReceived { peer_id: ctx.peer_id, frame }).unwrap();
+    ctx.writer.unbounded_send(BrokerCommand::FrameReceived { originating_peer_id: ctx.peer_id, frame }).unwrap();
     let retval = loop {
         let msg = ctx.reader.recv().await.unwrap();
         let msg = match msg {
@@ -100,6 +101,17 @@ smol_macros::test! {
 
         let resp = call(".broker", "ls", Some("access".into()), &mut call_ctx).await.unwrap();
         assert_eq!(resp, RpcValue::from(true));
+
+        let client_app_path = format!(".broker/client/{peer_id}/.app");
+        for (path, method) in [
+            (".broker/client", METH_LS),
+            (".broker/client", METH_DIR),
+            (client_app_path.as_str(), METH_PING),
+        ] {
+            let err = call(path, method, None, &mut call_ctx).await.expect_err("The client subtree requires SuperService");
+            assert_eq!(err.code, RpcErrorCode::PermissionDenied.into());
+        }
+
         let resp = call(".broker/access/users", "ls", None, &mut call_ctx).await;
         // viewer cannot list users
         assert!(resp.is_err());
@@ -207,12 +219,24 @@ smol_macros::test! {
         */
         let resp = call(".broker", "ls", Some("access".into()), &mut call_ctx).await.unwrap();
         assert_eq!(resp, RpcValue::from(true));
-        let resp = call(".broker", METH_SET_VERBOSITY, Some(".=E,shvbroker::peer=D".into()), &mut call_ctx).await.unwrap();
+        let resp = call(".broker/client", METH_LS, None, &mut call_ctx).await.unwrap();
+        assert_eq!(resp, RpcValue::from(vec![peer_id.to_string()]));
+        let methods = call(".broker/client", METH_DIR, Some(true.into()), &mut call_ctx).await.unwrap();
+        for name in [METH_DIR, METH_LS] {
+            let method = methods.as_list().iter().map(RpcValue::as_map)
+                .find(|method| method.get("name").is_some_and(|value| value.as_str() == name))
+                .expect("dir must list dir and ls");
+            assert_eq!(method.get("access"), Some(&RpcValue::from(AccessLevel::SuperService as i32)));
+        }
+        let resp = call(".broker", METH_SET_VERBOSITY, Some(".=E,shvbroker::peer=D,*=I,Access=O,=W".into()), &mut call_ctx).await.unwrap();
         assert_eq!(resp, RpcValue::null());
         {
             let log_specification = log_specification.read().unwrap();
             assert!(log_specification.enabled(log::Level::Debug, "shvbroker::peer"));
             assert!(!log_specification.enabled(log::Level::Debug, "shvbroker::brokerimpl"));
+            assert_eq!(log_specification.level_for_module(None), Some(log::LevelFilter::Warn));
+            assert_eq!(log_specification.level_for_module(Some("*")), Some(log::LevelFilter::Info));
+            assert_eq!(log_specification.level_for_module(Some("Access")), Some(log::LevelFilter::Off));
         }
         let resp = call(".broker/access", "ls", None, &mut call_ctx).await.unwrap();
         assert!(resp.is_list());
@@ -667,5 +691,68 @@ smol_macros::test! {
         assert!(peer_reader.try_recv().is_err());
 
         broker_task.cancel().await;
+    }
+}
+
+smol_macros::test! {
+    async fn test_signal_emission_requires_mount_point_and_prefixes_mounted_paths() {
+        let unmounted_peer_id: PeerId = 1;
+        let mounted_peer_id: PeerId = 2;
+        let subscriber_peer_id: PeerId = 3;
+        let subscription = Subscription::new(&SubscriptionParam {
+            ri: "**:*".parse().unwrap(),
+            ttl: None,
+        }).unwrap();
+        let (subscriber_sender, mut subscriber_reader) = unbounded();
+        let peers = smol::lock::RwLock::new(std::collections::BTreeMap::from([
+            (unmounted_peer_id, Peer {
+                id: unmounted_peer_id,
+                kind: PeerKind::Client {
+                    user: "test".to_string(),
+                },
+                sender: unbounded().0,
+                mount_point: None,
+                subscribe_api: None,
+                subscriptions: vec![],
+                forwarded_subscriptions: vec![],
+            }),
+            (mounted_peer_id, Peer {
+                id: mounted_peer_id,
+                kind: PeerKind::Device {
+                    user: "test".to_string(),
+                    device_id: None,
+                    mount_point: Some("test/device".to_string()),
+                },
+                sender: unbounded().0,
+                mount_point: Some("test/device".to_string()),
+                subscribe_api: None,
+                subscriptions: vec![],
+                forwarded_subscriptions: vec![],
+            }),
+            (subscriber_peer_id, Peer {
+                id: subscriber_peer_id,
+                kind: PeerKind::Client {
+                    user: "test".to_string(),
+                },
+                sender: subscriber_sender,
+                mount_point: None,
+                subscribe_api: None,
+                subscriptions: vec![subscription],
+                forwarded_subscriptions: vec![],
+            }),
+        ]));
+        let signal_frame = RpcMessage::new_signal("shv/dev/test", "changed").to_frame().unwrap();
+
+        assert!(BrokerImpl::emit_rpc_signal_frame(&peers, unmounted_peer_id, &signal_frame).await.is_err());
+        assert!(subscriber_reader.try_recv().is_err());
+        BrokerImpl::emit_rpc_signal_frame(&peers, mounted_peer_id, &signal_frame).await.unwrap();
+        match subscriber_reader.try_recv().unwrap() {
+            BrokerToPeerMessage::SendFrame(frame) => {
+                assert_eq!(frame.shv_path(), Some("test/device/shv/dev/test"));
+            }
+            message @ BrokerToPeerMessage::DisconnectByBroker { .. } => {
+                panic!("unexpected message: {message:?}");
+            }
+        }
     }
 }

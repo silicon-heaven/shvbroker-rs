@@ -177,6 +177,9 @@ fn test_broker() -> shvrpc::Result<()> {
     println!("---broker---: test/device/.app:ping()");
     assert_eq!(shv_call_child("test/device/.app", "ping", "")?, RpcValue::null());
     assert_eq!(shv_call_parent("test/child-broker/device/.app", "ping", "")?, RpcValue::null());
+    let device_info = shv_call_child(".broker", "mountedClientInfo", r#""test/device""#)?;
+    let client_id = device_info.as_map().get("clientId").ok_or("Device client ID missing")?.as_int();
+    assert_eq!(shv_call_child(&format!(".broker/client/{client_id}/.app"), "ping", "")?, RpcValue::null());
     println!("---broker---: test/device/number:ls()");
     assert_eq!(shv_call_child("test/device/state/number", "ls", "")?, rpcvalue::List::new().into());
     assert_eq!(shv_call_parent("test/child-broker/device/state/number", "ls", "")?, rpcvalue::List::new().into());

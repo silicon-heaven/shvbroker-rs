@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use flexi_logger::LogSpecification;
 use log::{debug, warn};
 use shvrpc::metamethod::{Flags, MetaMethod};
-use shvrpc::util::{children_on_path, find_longest_path_prefix};
+use shvrpc::util::{children_on_path, find_longest_path_prefix, starts_with_path};
 use shvrpc::{metamethod, RpcMessageMetaTags};
 use shvproto::{List, Map, RpcValue, rpcvalue};
 use shvrpc::metamethod::AccessLevel;
@@ -107,7 +107,13 @@ pub fn process_local_dir_ls<V>(mounts: &BTreeMap<String, V>, frame: &RpcFrame) -
     if method == METH_DIR && !is_mount_point && !is_remote_dir && !is_tree_leaf {
         // dir in the middle of the tree must be resolved locally
         if let Ok(rpcmsg) = frame.to_rpcmesage() {
-            let dir = dir(PUBLIC_DIR_LS_METHODS.iter(), rpcmsg.param().into());
+            let mut methods = PUBLIC_DIR_LS_METHODS;
+            if starts_with_path(shv_path, DIR_BROKER_CLIENT) {
+                for method in &mut methods {
+                    method.access = BROKER_CLIENT_ACCESS_LEVEL;
+                }
+            }
+            let dir = dir(methods.iter(), rpcmsg.param().into());
             return Some(Ok(dir))
         }
 
@@ -341,6 +347,8 @@ impl ShvNode for AppDeviceNode {
 }
 
 pub const DIR_BROKER: &str = ".broker";
+pub(crate) const DIR_BROKER_CLIENT: &str = ".broker/client";
+pub(crate) const BROKER_CLIENT_ACCESS_LEVEL: AccessLevel = AccessLevel::SuperService;
 pub const DIR_BROKER_CURRENT_CLIENT: &str = ".broker/currentClient";
 pub const DIR_BROKER_ACCESS_MOUNTS: &str = ".broker/access/mounts";
 pub const DIR_BROKER_ACCESS_USERS: &str = ".broker/access/users";

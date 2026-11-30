@@ -580,7 +580,7 @@ pub(crate) async fn peer_loop(
                                 peer_log!(peer_id, warn, "Peer has sent our internal 'DOT_LOCAL_HACK: {val}', removing it from the frame");
                             }
 
-                            broker_writer.unbounded_send(BrokerCommand::FrameReceived { peer_id, frame })?;
+                            broker_writer.unbounded_send(BrokerCommand::FrameReceived { originating_peer_id: peer_id, frame })?;
                         }
                         Err(err) => {
                             let meta_rpc_error = match &err {
@@ -610,7 +610,7 @@ pub(crate) async fn peer_loop(
                                     // Forward the error response to the request caller
                                     let mut rpc_msg = RpcMessage::from_meta(meta.clone());
                                     rpc_msg.set_error(rpc_error);
-                                    broker_writer.unbounded_send(BrokerCommand::FrameReceived { peer_id, frame: rpc_msg.to_frame()? })?;
+                                    broker_writer.unbounded_send(BrokerCommand::FrameReceived { originating_peer_id: peer_id, frame: rpc_msg.to_frame()? })?;
                                 }
                             } else {
                                 peer_log!(peer_id, debug, "Peer receive frame error: {err}");
@@ -792,9 +792,9 @@ fn process_broker_client_peer_frame(peer_id: PeerId, frame: RpcFrame, shv_root: 
             frame.meta.insert(DOT_LOCAL_HACK, true.into());
         }
         frame = fix_request_frame_shv_root(frame, shv_root)?;
-        broker_writer.unbounded_send(BrokerCommand::FrameReceived { peer_id, frame })?;
+        broker_writer.unbounded_send(BrokerCommand::FrameReceived { originating_peer_id: peer_id, frame })?;
     } else if frame.is_signal() || frame.is_response() {
-        broker_writer.unbounded_send(BrokerCommand::FrameReceived { peer_id, frame })?;
+        broker_writer.unbounded_send(BrokerCommand::FrameReceived { originating_peer_id: peer_id, frame })?;
     } else {
         warn!("Invalid frame type received: {frame}");
     }
