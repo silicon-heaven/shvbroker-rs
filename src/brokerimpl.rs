@@ -97,7 +97,7 @@ pub enum BrokerCommand {
         result_sender: Option<oneshot::Sender<Result<(), String>>>,
     },
     FrameReceived {
-        peer_id: PeerId,
+        originating_peer_id: PeerId,
         frame: RpcFrame,
     },
     PeerGone {
@@ -1390,7 +1390,7 @@ impl BrokerImpl {
     async fn process_broker_command(&mut self, broker_command: BrokerCommand, ex: &smol::Executor<'static>) -> shvrpc::Result<()> {
         match broker_command {
             BrokerCommand::FrameReceived {
-                peer_id,
+                originating_peer_id: peer_id,
                 frame,
             } => {
                 if let Err(err) = self.process_rpc_frame(peer_id, frame).await {

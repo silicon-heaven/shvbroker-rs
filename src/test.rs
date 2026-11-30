@@ -28,7 +28,7 @@ async fn call2(shv_path: &str, method: &str, param: Option<RpcValue>, ctx: &mut 
     let rqid = resp_rq_id.map_or_else(|| rq.request_id(), Some);
     let frame = RpcFrame::from_rpcmessage(&rq).expect("valid message");
     println!("request: {}", frame.to_rpcmesage().unwrap());
-    ctx.writer.unbounded_send(BrokerCommand::FrameReceived { peer_id: ctx.peer_id, frame }).unwrap();
+    ctx.writer.unbounded_send(BrokerCommand::FrameReceived { originating_peer_id: ctx.peer_id, frame }).unwrap();
     let retval = loop {
         let msg = ctx.reader.recv().await.unwrap();
         let msg = match msg {
