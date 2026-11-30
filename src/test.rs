@@ -726,7 +726,7 @@ smol_macros::test! {
             BrokerToPeerMessage::SendFrame(frame) => {
                 assert_eq!(frame.shv_path(), Some("test/device/shv/dev/test"));
             }
-            message => {
+            message @ BrokerToPeerMessage::DisconnectByBroker { .. } => {
                 panic!("unexpected message: {message:?}");
             }
         }
