@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use flexi_logger::LogSpecification;
 use log::{debug, warn};
 use shvrpc::metamethod::{Flags, MetaMethod};
-use shvrpc::util::{children_on_path, find_longest_path_prefix};
+use shvrpc::util::{children_on_path, find_longest_path_prefix, starts_with_path};
 use shvrpc::{metamethod, RpcMessageMetaTags};
 use shvproto::{List, Map, RpcValue, rpcvalue};
 use shvrpc::metamethod::AccessLevel;
@@ -35,11 +35,6 @@ pub const METH_UNSUBSCRIBE: &str = "unsubscribe";
 pub const META_METHOD_PUBLIC_DIR: MetaMethod = MetaMethod::new_static(METH_DIR, Flags::empty(), AccessLevel::Browse, "DirParam",  "DirResult", &[], "");
 pub const META_METHOD_PUBLIC_LS: MetaMethod = MetaMethod::new_static(METH_LS, Flags::empty(), AccessLevel::Browse, "LsParam",  "LsResult", &[], "");
 pub const PUBLIC_DIR_LS_METHODS: [MetaMethod; 2] = [META_METHOD_PUBLIC_DIR, META_METHOD_PUBLIC_LS];
-pub(crate) const META_METHOD_BROKER_CLIENT_LS: MetaMethod = {
-    let mut method = META_METHOD_PUBLIC_LS;
-    method.access = AccessLevel::SuperService;
-    method
-};
 pub const DOT_LOCAL_GRANT: &str = "dot_local";
 pub const DOT_LOCAL_DIR: &str = ".local";
 pub const DOT_LOCAL_HACK: &str = "dot-local-hack";
@@ -112,11 +107,12 @@ pub fn process_local_dir_ls<V>(mounts: &BTreeMap<String, V>, frame: &RpcFrame) -
     if method == METH_DIR && !is_mount_point && !is_remote_dir && !is_tree_leaf {
         // dir in the middle of the tree must be resolved locally
         if let Ok(rpcmsg) = frame.to_rpcmesage() {
-            let methods = if shv_path == DIR_BROKER_CLIENT {
-                [META_METHOD_PUBLIC_DIR, META_METHOD_BROKER_CLIENT_LS]
-            } else {
-                PUBLIC_DIR_LS_METHODS
-            };
+            let mut methods = PUBLIC_DIR_LS_METHODS;
+            if starts_with_path(shv_path, DIR_BROKER_CLIENT) {
+                for method in &mut methods {
+                    method.access = BROKER_CLIENT_ACCESS_LEVEL;
+                }
+            }
             let dir = dir(methods.iter(), rpcmsg.param().into());
             return Some(Ok(dir))
         }
@@ -352,6 +348,7 @@ impl ShvNode for AppDeviceNode {
 
 pub const DIR_BROKER: &str = ".broker";
 pub(crate) const DIR_BROKER_CLIENT: &str = ".broker/client";
+pub(crate) const BROKER_CLIENT_ACCESS_LEVEL: AccessLevel = AccessLevel::SuperService;
 pub const DIR_BROKER_CURRENT_CLIENT: &str = ".broker/currentClient";
 pub const DIR_BROKER_ACCESS_MOUNTS: &str = ".broker/access/mounts";
 pub const DIR_BROKER_ACCESS_USERS: &str = ".broker/access/users";

@@ -17,7 +17,7 @@ use shvrpc::util::join_path;
 use smol::Executor;
 use crate::brokerimpl::{BrokerToPeerMessage, PeerKind, BrokerCommand};
 use crate::config::{AccessRule, BrokerConfig, Mount, Password, Role, SharedBrokerConfig, User};
-use crate::shvnode::{METH_APPLY_ACCESS_CONFIG_TO_DATABASE, METH_CHANGE_PASSWORD, METH_DIR, METH_LS, METH_SET_VALUE, METH_SET_VERBOSITY, METH_SUBSCRIBE, METH_UNSUBSCRIBE, METH_VALUE};
+use crate::shvnode::{METH_APPLY_ACCESS_CONFIG_TO_DATABASE, METH_CHANGE_PASSWORD, METH_DIR, METH_LS, METH_PING, METH_SET_VALUE, METH_SET_VERBOSITY, METH_SUBSCRIBE, METH_UNSUBSCRIBE, METH_VALUE};
 
 struct CallCtx {
     writer: UnboundedSender<BrokerCommand>,
@@ -101,14 +101,16 @@ smol_macros::test! {
 
         let resp = call(".broker", "ls", Some("access".into()), &mut call_ctx).await.unwrap();
         assert_eq!(resp, RpcValue::from(true));
-        let err = call(".broker/client", METH_LS, None, &mut call_ctx).await.expect_err("Listing clients requires SuperService");
-        assert_eq!(err.code, RpcErrorCode::PermissionDenied.into());
 
-        let methods = call(".broker/client", METH_DIR, Some(true.into()), &mut call_ctx).await.unwrap();
-        let ls = methods.as_list().iter().map(RpcValue::as_map)
-            .find(|method| method.get("name").is_some_and(|name| name.as_str() == METH_LS))
-            .expect("dir must list ls");
-        assert_eq!(ls.get("access"), Some(&RpcValue::from(AccessLevel::SuperService as i32)));
+        let client_app_path = format!(".broker/client/{peer_id}/.app");
+        for (path, method) in [
+            (".broker/client", METH_LS),
+            (".broker/client", METH_DIR),
+            (client_app_path.as_str(), METH_PING),
+        ] {
+            let err = call(path, method, None, &mut call_ctx).await.expect_err("The client subtree requires SuperService");
+            assert_eq!(err.code, RpcErrorCode::PermissionDenied.into());
+        }
 
         let resp = call(".broker/access/users", "ls", None, &mut call_ctx).await;
         // viewer cannot list users
@@ -219,6 +221,13 @@ smol_macros::test! {
         assert_eq!(resp, RpcValue::from(true));
         let resp = call(".broker/client", METH_LS, None, &mut call_ctx).await.unwrap();
         assert_eq!(resp, RpcValue::from(vec![peer_id.to_string()]));
+        let methods = call(".broker/client", METH_DIR, Some(true.into()), &mut call_ctx).await.unwrap();
+        for name in [METH_DIR, METH_LS] {
+            let method = methods.as_list().iter().map(RpcValue::as_map)
+                .find(|method| method.get("name").is_some_and(|value| value.as_str() == name))
+                .expect("dir must list dir and ls");
+            assert_eq!(method.get("access"), Some(&RpcValue::from(AccessLevel::SuperService as i32)));
+        }
         let resp = call(".broker", METH_SET_VERBOSITY, Some(".=E,shvbroker::peer=D,*=I,Access=O,=W".into()), &mut call_ctx).await.unwrap();
         assert_eq!(resp, RpcValue::null());
         {
