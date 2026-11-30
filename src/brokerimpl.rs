@@ -1228,6 +1228,9 @@ impl BrokerImpl {
             }
             return Ok(());
         } else if frame.is_response() {
+            if self.peers.read().await.get(&peer_id).is_some_and(|peer| peer.mount_point.is_none()) {
+                return Err("Ignoring a response from a non-mounted peer".into());
+            }
             let mut frame = frame;
             if let Some(fwd_peer_id) = frame.pop_caller_id() {
                 if frame.tag(RevCallerIds as i32).is_some() {
@@ -1884,6 +1887,7 @@ mod test {
     use std::collections::BTreeMap;
 
     use crate::brokerimpl::BrokerCommand;
+    use crate::brokerimpl::BrokerToPeerMessage;
     use crate::brokerimpl::LastLogin;
     use crate::brokerimpl::Peer;
     use crate::brokerimpl::PeerKind;
@@ -1894,6 +1898,8 @@ mod test {
     use crate::config::AccessConfig;
     use crate::config::Password;
     use crate::config::{BrokerConfig, SharedBrokerConfig};
+    use shvrpc::rpcmessage::PeerId;
+    use shvrpc::{RpcMessage, RpcMessageMetaTags};
 
     smol_macros::test! {
         async fn test_broker() {
@@ -1985,6 +1991,86 @@ mod test {
                 let resp = reader.try_recv().expect("Receiving responses must work").expect("We need to have a value");
                 assert_eq!(resp.is_some(), expected_result);
             }
+        }
+    }
+
+    smol_macros::test! {
+        async fn test_unmounted_peer_responses_are_ignored(ex: std::sync::Arc<smol::Executor<'static>>) {
+            let config = BrokerConfig::default();
+            let access = config.access.clone();
+            let (command_sender, _) = unbounded();
+            let mut broker = BrokerImpl::new(
+                SharedBrokerConfig::new(config),
+                access,
+                LastLogin::default(),
+                Policies::default(),
+                command_sender,
+                None,
+                std::sync::Arc::new(std::sync::RwLock::new(flexi_logger::LogSpecification::info())),
+                ex.clone(),
+            );
+
+            let unmounted_peer_id: PeerId = 1;
+            let mounted_peer_id: PeerId = 2;
+            let caller_peer_id: PeerId = 3;
+            let (unmounted_sender, mut unmounted_receiver) = unbounded::<BrokerToPeerMessage>();
+            let (caller_sender, mut caller_receiver) = unbounded();
+            broker.peers.write().await.extend([
+                (unmounted_peer_id, Peer {
+                    id: unmounted_peer_id,
+                    kind: PeerKind::Client {
+                        user: "test".to_string(),
+                    },
+                    sender: unmounted_sender,
+                    mount_point: None,
+                    subscribe_api: None,
+                    subscriptions: vec![],
+                    forwarded_subscriptions: vec![],
+                }),
+                (mounted_peer_id, Peer {
+                    id: mounted_peer_id,
+                    kind: PeerKind::Device {
+                        user: "test".to_string(),
+                        device_id: None,
+                        mount_point: Some("test/device".to_string()),
+                    },
+                    sender: unbounded().0,
+                    mount_point: Some("test/device".to_string()),
+                    subscribe_api: None,
+                    subscriptions: vec![],
+                    forwarded_subscriptions: vec![],
+                }),
+                (caller_peer_id, Peer {
+                    id: caller_peer_id,
+                    kind: PeerKind::Client {
+                        user: "test".to_string(),
+                    },
+                    sender: caller_sender,
+                    mount_point: None,
+                    subscribe_api: None,
+                    subscriptions: vec![],
+                    forwarded_subscriptions: vec![],
+                }),
+            ]);
+
+            let mut forwarded_request = RpcMessage::new_request("test/device", "method");
+            forwarded_request.push_caller_id(caller_peer_id);
+            let forwarded_response = forwarded_request.prepare_response().unwrap().to_frame().unwrap();
+            // Caller-ID responses from unmounted peers are ignored without disconnecting them.
+            broker.process_broker_command(BrokerCommand::FrameReceived {
+                originating_peer_id: unmounted_peer_id,
+                frame: forwarded_response.clone(),
+            }, &ex).await.unwrap();
+            assert!(caller_receiver.try_recv().is_err());
+            assert!(unmounted_receiver.try_recv().is_err());
+            assert!(broker.peers.read().await.contains_key(&unmounted_peer_id));
+
+            // Caller-ID responses from mounted peers are still forwarded.
+            broker.process_broker_command(BrokerCommand::FrameReceived {
+                originating_peer_id: mounted_peer_id,
+                frame: forwarded_response,
+            }, &ex).await.unwrap();
+            assert!(matches!(caller_receiver.try_recv().unwrap(), BrokerToPeerMessage::SendFrame(_)));
         }
     }
 
