@@ -35,8 +35,6 @@ After obtaining an access token, the client submits it as a [`TOKEN` login](http
 }
 ```
 
-The broker resolves the user during broker-side processing.
-
 ## Broker-side processing
 
 Access-token validation and identity and group resolution are implementation-defined. `shvbroker-rs` performs these
