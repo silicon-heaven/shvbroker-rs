@@ -463,14 +463,18 @@ async fn server_accept_loop(
         peer_log!(peer_id, info, "Accepted TCP connection from peer: {peer_addr:?}");
 
         let stream: AsyncReadWriteBox = if let Some(tls_acceptor) = tls_acceptor.clone() {
-            match tls_acceptor.accept(stream).await {
-                Ok(stream) => {
+            match tls_acceptor.accept(stream).timeout(Duration::from_secs(10)).await {
+                Some(Ok(stream)) => {
                     peer_log!(peer_id, info, "TLS handshake OK, peer: {peer_addr:?}");
                     Box::new(stream)
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     error!("TLS handshake FAILED, peer: {peer_addr:?}, err: {err}");
                     smol::Timer::after(Duration::from_secs(1)).await;
+                    continue;
+                }
+                None => {
+                    error!("TLS handshake timed out, peer: {peer_addr:?}");
                     continue;
                 }
             }
