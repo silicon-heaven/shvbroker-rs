@@ -462,27 +462,33 @@ async fn server_accept_loop(
         let peer_addr = stream.peer_addr().as_ref().map(core::net::SocketAddr::ip).ok();
         peer_log!(peer_id, info, "Accepted TCP connection from peer: {peer_addr:?}");
 
-        let stream: AsyncReadWriteBox = if let Some(tls_acceptor) = tls_acceptor.clone() {
-            match tls_acceptor.accept(stream).timeout(Duration::from_secs(10)).await {
-                Some(Ok(stream)) => {
-                    peer_log!(peer_id, info, "TLS handshake OK, peer: {peer_addr:?}");
-                    Box::new(stream)
+        let tls_acceptor = tls_acceptor.clone();
+        let broker_sender = broker_sender.clone();
+        let broker_config = broker_config.clone();
+        let peer_ex = ex.clone();
+        spawn_and_log_error(&ex, async move {
+            let stream: AsyncReadWriteBox = if let Some(tls_acceptor) = tls_acceptor {
+                match tls_acceptor.accept(stream).timeout(Duration::from_secs(10)).await {
+                    Some(Ok(stream)) => {
+                        peer_log!(peer_id, info, "TLS handshake OK, peer: {peer_addr:?}");
+                        Box::new(stream)
+                    }
+                    Some(Err(err)) => {
+                        error!("TLS handshake FAILED, peer: {peer_addr:?}, err: {err}");
+                        smol::Timer::after(Duration::from_secs(1)).await;
+                        return Ok(());
+                    }
+                    None => {
+                        error!("TLS handshake timed out, peer: {peer_addr:?}");
+                        return Ok(());
+                    }
                 }
-                Some(Err(err)) => {
-                    error!("TLS handshake FAILED, peer: {peer_addr:?}, err: {err}");
-                    smol::Timer::after(Duration::from_secs(1)).await;
-                    continue;
-                }
-                None => {
-                    error!("TLS handshake timed out, peer: {peer_addr:?}");
-                    continue;
-                }
-            }
-        } else {
-            Box::new(stream)
-        };
+            } else {
+                Box::new(stream)
+            };
 
-        spawn_and_log_error(&ex, peer::try_peer_loop(peer_id, peer_addr, server_mode, broker_sender.clone(), stream, broker_config.clone(), ex.clone())).detach();
+            peer::try_peer_loop(peer_id, peer_addr, server_mode, broker_sender, stream, broker_config, peer_ex).await
+        }).detach();
     }
     Ok(())
 }
