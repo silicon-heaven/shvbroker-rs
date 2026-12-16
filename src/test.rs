@@ -16,7 +16,7 @@ use shvrpc::rpcmessage::{PeerId, Response, RpcError, RpcErrorCode, RqId};
 use shvrpc::util::join_path;
 use smol::Executor;
 use crate::brokerimpl::{BrokerToPeerMessage, PeerKind, BrokerCommand};
-use crate::config::{AccessRule, BrokerConfig, Mount, Password, Role, SharedBrokerConfig, User};
+use crate::config::{AccessConfig, AccessRule, BrokerConfig, Mount, Password, Role, SharedBrokerConfig, User};
 use crate::shvnode::{METH_APPLY_ACCESS_CONFIG_TO_DATABASE, METH_CHANGE_PASSWORD, METH_DIR, METH_LS, METH_PING, METH_SET_VALUE, METH_SET_VERBOSITY, METH_SUBSCRIBE, METH_UNSUBSCRIBE, METH_VALUE};
 
 struct CallCtx {
@@ -688,6 +688,43 @@ smol_macros::test! {
         let err = result_receiver.await.unwrap().unwrap_err();
         assert_eq!(err, "Cannot find mount point for device ID: 'unknown-device-id'");
         // registration error must not be reported as disconnectbybroker signal
+        assert!(peer_reader.try_recv().is_err());
+
+        broker_task.cancel().await;
+    }
+}
+
+smol_macros::test! {
+    async fn test_new_peer_without_roles_is_rejected(ex: Arc<Executor<'_>>) {
+        let mut config = BrokerConfig::default();
+        let mut users = config.access.users().clone();
+        users.insert("roleless".to_string(), User {
+            password: Password::Plain("password".to_string()),
+            roles: vec![],
+            deactivated: false,
+            expires: None,
+            deactivated_reason: None,
+        });
+        config.access = AccessConfig::new(users, config.access.roles().clone(), config.access.mounts().clone()).unwrap();
+
+        let config = SharedBrokerConfig::new(config);
+        let access = config.access.clone();
+        let (broker_sender, broker_receiver) = unbounded();
+        let broker = BrokerImpl::new(config, access, LastLogin::default(), Policies::default(), broker_sender.clone(), None, Arc::new(RwLock::new(LogSpecification::info())), ex.clone());
+        let broker_task = ex.clone().spawn(crate::brokerimpl::broker_loop(broker, broker_receiver, ex));
+
+        let (peer_writer, mut peer_reader) = unbounded::<BrokerToPeerMessage>();
+        let (result_sender, result_receiver) = futures::channel::oneshot::channel();
+        broker_sender.unbounded_send(BrokerCommand::NewPeer {
+            peer_id: 5,
+            peer_kind: PeerKind::Client {
+                user: "roleless".to_string(),
+            },
+            sender: peer_writer,
+            result_sender: Some(result_sender),
+        }).unwrap();
+
+        assert_eq!(result_receiver.await.unwrap().unwrap_err(), "Unauthorized");
         assert!(peer_reader.try_recv().is_err());
 
         broker_task.cancel().await;
