@@ -1791,6 +1791,10 @@ impl BrokerImpl {
             forwarded_subscriptions: vec![],
         };
 
+        if user_base_roles(&*self.oauth2_user_groups.read().await, &*self.access.read().await, &peer).is_empty() {
+            return Err(DisconnectPeerReason { msg: format!("peer({peer_id}): Login rejected, because no roles were found"), msg_for_peer: Some("Unauthorized".into()) });
+        }
+
         if let Some(mount_point) = effective_mount_point.as_ref() {
             if let Some(mount) = self.mounts.get(mount_point) {
                 return Err(DisconnectPeerReason {
