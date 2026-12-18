@@ -4,6 +4,7 @@ pub mod shvnode;
 pub mod brokerimpl;
 mod peer;
 mod tunnelnode;
+#[cfg(unix)]
 mod serial;
 pub mod sql;
 

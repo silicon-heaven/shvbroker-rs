@@ -7,7 +7,9 @@ use crate::spawn::spawn_and_log_error;
 use crate::sql::{TBL_LAST_LOGIN, update_sql};
 use crate::tunnelnode::TunnelNode;
 use crate::peer::peer_log;
-use crate::{cut_prefix, peer, serial};
+#[cfg(unix)]
+use crate::serial;
+use crate::{cut_prefix, peer};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use futures::stream::FuturesUnordered;
@@ -536,7 +538,13 @@ pub async fn run_broker(broker_impl: BrokerImpl, command_receiver: UnboundedRece
             "ssl" => spawn_and_log_error(&ex, server_accept_loop(address_string(url), Some(tls_config(url)?), ServerMode::Tcp, broker_sender.clone(), broker_config.clone(), valve.clone(), ex.clone())),
             "ws" => spawn_and_log_error(&ex, server_accept_loop(address_string(url), None, ServerMode::WebSocket, broker_sender.clone(), broker_config.clone(), valve.clone(), ex.clone())),
             "wss" => spawn_and_log_error(&ex, server_accept_loop(address_string(url), Some(tls_config(url)?), ServerMode::WebSocket, broker_sender.clone(), broker_config.clone(), valve.clone(), ex.clone())),
+            #[cfg(unix)]
             "serial" | "tty" => spawn_and_log_error(&ex, serial::try_serial_peer_loop(next_peer_id(), broker_sender.clone(), url.path().into(), broker_config.clone(), ex.clone())),
+            #[cfg(not(unix))]
+            "serial" | "tty" => {
+                error!("URL scheme {} is not supported on this platform", url.scheme());
+                continue;
+            }
             _ => { spawn_and_log_error(&ex, async move { Ok(()) })}
         };
         listen_tasks.push(task);
@@ -549,7 +557,7 @@ pub async fn run_broker(broker_impl: BrokerImpl, command_receiver: UnboundedRece
             continue
         }
         let scheme = peer_config.client.url.scheme();
-        if !["tcp", "ssl", "serial"].contains(&scheme) {
+        if !(matches!(scheme, "tcp" | "ssl") || cfg!(unix) && scheme == "serial") {
             if !cfg!(feature = "can") || scheme != "can" {
                 // CAN connections are handled below
                 error!("URL scheme {scheme} is not supported for a broker connection");
@@ -557,7 +565,7 @@ pub async fn run_broker(broker_impl: BrokerImpl, command_receiver: UnboundedRece
             continue
         }
         let peer_id = next_peer_id();
-        spawn_and_log_error(&ex, peer::broker_as_client_peer_loop_with_reconnect(peer_id, peer_config.clone(), broker_sender.clone(), ex.clone())).detach();
+        spawn_and_log_error(&ex, peer::broker_as_client_peer_loop_with_reconnect(peer_id, peer_config.clone(), broker_sender.clone())).detach();
     }
 
     #[cfg(feature = "can")]
