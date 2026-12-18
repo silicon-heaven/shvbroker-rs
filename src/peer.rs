@@ -48,6 +48,7 @@ use smol::io::BufReader;
 use smol::net::TcpStream;
 use crate::config::{BrokerConnectionConfig, ConnectionMountSettings, SharedBrokerConfig};
 use crate::cut_prefix;
+#[cfg(unix)]
 use crate::serial::create_serial_frame_reader_writer;
 
 #[cfg(any(feature = "entra-id", feature = "google-auth"))]
@@ -731,7 +732,6 @@ pub(crate) async fn broker_as_client_peer_loop_with_reconnect(
     peer_id: PeerId,
     config: BrokerConnectionConfig,
     broker_writer: UnboundedSender<BrokerCommand>,
-    ex: Arc<smol::Executor<'static>>,
 ) -> shvrpc::Result<()> {
     info!("Spawning broker peer connection loop: {}", config.name);
 
@@ -755,10 +755,9 @@ pub(crate) async fn broker_as_client_peer_loop_with_reconnect(
             config.clone(),
             broker_writer.clone(),
             tls.clone(),
-            &ex,
         ).await {
-            Ok(()) => info!("Peer broker loop finished without error"),
-            Err(err) => error!("Peer broker loop finished with error: {err}"),
+            Ok(()) => peer_log!(peer_id, info, "Peer broker loop finished without error"),
+            Err(err) => peer_log!(peer_id, error, "Peer broker loop finished with error: {err}"),
         }
 
         broker_writer.unbounded_send(BrokerCommand::PeerGone { peer_id })?;
@@ -806,7 +805,6 @@ async fn broker_as_client_peer_loop_from_url(
     config: BrokerConnectionConfig,
     broker_writer: UnboundedSender<BrokerCommand>,
     tls: Option<(Arc<futures_rustls::TlsConnector>, futures_rustls::pki_types::ServerName<'static>)>,
-    ex: &smol::Executor<'static>,
 ) -> shvrpc::Result<()> {
     let url = &config.client.url;
     let scheme = url.scheme();
@@ -816,7 +814,6 @@ async fn broker_as_client_peer_loop_from_url(
         config: BrokerConnectionConfig,
         broker_writer: UnboundedSender<BrokerCommand>,
         stream: S,
-        ex: &smol::Executor<'static>,
     ) -> shvrpc::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -837,7 +834,6 @@ async fn broker_as_client_peer_loop_from_url(
             broker_writer,
             frame_reader,
             frame_writer,
-            ex,
         ).await
     }
 
@@ -847,7 +843,7 @@ async fn broker_as_client_peer_loop_from_url(
             let address = format!("{host}:{port}");
             info!("Connecting to TCP broker peer: {address}");
             let stream = TcpStream::connect(&address).await?;
-            setup_stream_and_run(peer_id, config, broker_writer, stream, ex).await
+            setup_stream_and_run(peer_id, config, broker_writer, stream).await
         }
         "ssl" => {
             let (host, port) = (url.host_str().unwrap_or_default(), url.port().unwrap_or(3756));
@@ -859,12 +855,13 @@ async fn broker_as_client_peer_loop_from_url(
             let stream = connector
                 .connect(server_name, stream)
                 .await?;
-            setup_stream_and_run(peer_id, config, broker_writer, stream, ex).await
+            setup_stream_and_run(peer_id, config, broker_writer, stream).await
         }
+        #[cfg(unix)]
         "serial" => {
             let port_name = url.path();
             info!("Connecting to serial broker peer: {port_name}");
-            let (frame_reader, frame_writer) = create_serial_frame_reader_writer(port_name, peer_id)?;
+            let (_port, frame_reader, frame_writer) = create_serial_frame_reader_writer(port_name, peer_id)?;
             broker_as_client_peer_loop(
                 peer_id,
                 login_params_from_client_config(&config.client),
@@ -873,7 +870,6 @@ async fn broker_as_client_peer_loop_from_url(
                 broker_writer,
                 frame_reader,
                 frame_writer,
-                ex,
             ).await
         }
         _ => Err(format!("Scheme {scheme} is not supported yet.").into()),
@@ -950,7 +946,6 @@ pub(crate) async fn can_interface_task(can_interface_config: crate::brokerimpl::
         channels.insert(peer_local_addr, PeerChannels { writer_ack_tx, reader_frames_tx });
         let login_params = connection_config.login_params.clone();
         let connection_settings = connection_config.connection_settings.clone();
-        let ex2 = ex.clone();
         tasks.push(ex.spawn(async move {
             let frame_reader = CanFrameReader::new(reader_frames_rx, reader_ack_tx, peer_id, peer_addr);
             let frame_writer = CanFrameWriter::new(writer_frames_tx, writer_ack_rx, peer_id, peer_addr, local_addr);
@@ -962,7 +957,6 @@ pub(crate) async fn can_interface_task(can_interface_config: crate::brokerimpl::
                 broker_sender,
                 frame_reader,
                 frame_writer,
-                &ex2,
             ).await;
             (peer_id, peer_local_addr, res)
         }));
@@ -1259,7 +1253,6 @@ pub(crate) async fn can_interface_task(can_interface_config: crate::brokerimpl::
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "Oh well.")]
 async fn broker_as_client_peer_loop(
     peer_id: PeerId,
     login_params: LoginParams,
@@ -1267,8 +1260,7 @@ async fn broker_as_client_peer_loop(
     reset_session: bool,
     broker_writer: UnboundedSender<BrokerCommand>,
     mut frame_reader: impl FrameReader + Send,
-    mut frame_writer: impl FrameWriter + Send + 'static,
-    ex: &smol::Executor<'static>,
+    mut frame_writer: impl FrameWriter + Send,
 ) -> shvrpc::Result<()>
 {
     let heartbeat_interval = login_params.heartbeat_interval;
@@ -1305,15 +1297,12 @@ async fn broker_as_client_peer_loop(
     };
 
     let (frames_tx, mut frames_rx) = futures::channel::mpsc::unbounded();
-    ex.spawn(async move {
+    let mut write_frames = pin!(async move {
         while let Some(frame) = frames_rx.next().await {
-            if let Err(e) = frame_writer.send_frame(frame).await {
-                log::debug!("frame send failed: {e}");
-                return Err((e, frame_writer));
-            }
+            frame_writer.send_frame(frame).or(frame_write_timeout()).await?;
         }
-        Ok(frame_writer)
-    }).detach();
+        Ok(())
+    }.fuse());
 
     let mut fut_timeout = make_timeout();
     let mut peer_communicated = false;
@@ -1325,6 +1314,7 @@ async fn broker_as_client_peer_loop(
             fut_timeout = make_timeout();
         }
         select! {
+            result = write_frames => return result,
             _ = fut_timeout => {
                 // send heartbeat
                 let msg = RpcMessage::new_request(".app", METH_PING);
