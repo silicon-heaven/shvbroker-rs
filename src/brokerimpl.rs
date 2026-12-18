@@ -433,10 +433,13 @@ async fn server_accept_loop(
         .await
         .map_err(|err| format!("Cannot listen on address {address}: {err}"))?;
 
-    match server_mode {
-        ServerMode::Tcp => info!("Listening on TCP: {address}"),
-        ServerMode::WebSocket => info!("Listening on WebSocket: {address}"),
-    }
+    let scheme = match (server_mode, tls_config.is_some()) {
+        (ServerMode::Tcp, false) => "tcp",
+        (ServerMode::Tcp, true) => "ssl",
+        (ServerMode::WebSocket, false) => "ws",
+        (ServerMode::WebSocket, true) => "wss",
+    };
+    info!("Listening on {scheme}://{address}");
 
     let tls_acceptor = if let Some(tls_config) = &tls_config {
         info!("TLS enabled");
